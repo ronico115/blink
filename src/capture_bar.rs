@@ -151,12 +151,14 @@ pub(crate) fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 pub struct Fonts {
     pub regular: FontArc,
     pub semibold: FontArc,
+    /// CJK fallback (Yu Gothic / Meiryo / MS Gothic), for glyphs Segoe UI lacks.
+    pub cjk: Option<FontArc>,
 }
 
 impl Fonts {
     #[cfg(test)]
     pub fn new(regular: FontArc, semibold: FontArc) -> Self {
-        Self { regular, semibold }
+        Self { regular, semibold, cjk: None }
     }
 
     fn load() -> Self {
@@ -178,7 +180,8 @@ impl Fonts {
         };
         let regular = read(&["segoeui.ttf"]).unwrap_or_else(fallback);
         let semibold = read(&["seguisb.ttf", "segoeuib.ttf"]).unwrap_or_else(|| regular.clone());
-        Self { regular, semibold }
+        let cjk = read(&["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]);
+        Self { regular, semibold, cjk }
     }
 }
 
@@ -196,15 +199,30 @@ pub(crate) fn px_scale(font: &FontArc, em: f32) -> PxScale {
 
 pub(crate) fn text_width(font: &FontArc, em: f32, s: &str) -> f32 {
     let sf = font.as_scaled(px_scale(font, em));
+    let sf_cjk = fonts().cjk.as_ref().map(|f| f.as_scaled(px_scale(f, em)));
     let mut w = 0.0;
-    let mut prev = None;
+    let mut prev: Option<(bool, ab_glyph::GlyphId)> = None;
     for c in s.chars() {
-        let id = font.glyph_id(c);
-        if let Some(p) = prev {
-            w += sf.kern(p, id);
+        // Chars the main font lacks come from the CJK fallback when it has them.
+        let mut u = false;
+        let mut id = sf.glyph_id(c);
+        if id == ab_glyph::GlyphId(0) {
+            if let Some(sc) = &sf_cjk {
+                let cid = sc.glyph_id(c);
+                if cid != ab_glyph::GlyphId(0) {
+                    u = true;
+                    id = cid;
+                }
+            }
         }
-        w += sf.h_advance(id);
-        prev = Some(id);
+        let s = if u { sf_cjk.as_ref().expect("cjk pick without cjk font") } else { &sf };
+        if let Some((pu, p)) = prev {
+            if pu == u {
+                w += s.kern(p, id);
+            }
+        }
+        w += s.h_advance(id);
+        prev = Some((u, id));
     }
     w
 }
@@ -217,22 +235,44 @@ pub(crate) fn cap_height(font: &FontArc, em: f32) -> f32 {
 
 /// Draws `s` with its left edge at `x`, vertically centered on `cy`.
 pub(crate) fn draw_text(pix: &mut Pixmap, font: &FontArc, em: f32, x: f32, cy: f32, color: Color32, s: &str) {
-    let scale = px_scale(font, em);
-    let sf = font.as_scaled(scale);
+    let sf = font.as_scaled(px_scale(font, em));
+    let cjk = fonts().cjk.as_ref();
+    let sf_cjk = cjk.map(|f| f.as_scaled(px_scale(f, em)));
     let baseline = (cy + cap_height(font, em) / 2.0).round();
     let (w, h) = (pix.width() as i32, pix.height() as i32);
     let pixels = pix.pixels_mut();
     let mut pen = x.round();
-    let mut prev = None;
+    let mut prev: Option<(bool, ab_glyph::GlyphId)> = None;
     for c in s.chars() {
-        let id = font.glyph_id(c);
-        if let Some(p) = prev {
-            pen += sf.kern(p, id);
+        // Chars the main font lacks come from the CJK fallback when it has them.
+        let mut u = false;
+        let mut id = font.glyph_id(c);
+        if id == ab_glyph::GlyphId(0) {
+            if let Some(sc) = &sf_cjk {
+                let cid = sc.glyph_id(c);
+                if cid != ab_glyph::GlyphId(0) {
+                    u = true;
+                    id = cid;
+                }
+            }
         }
-        let g = id.with_scale_and_position(scale, point(pen, baseline));
-        pen += sf.h_advance(id);
-        prev = Some(id);
-        let Some(o) = font.outline_glyph(g) else { continue };
+        let (f, sfont) = if u {
+            (
+                cjk.expect("cjk pick without cjk font"),
+                sf_cjk.as_ref().expect("cjk pick without cjk font"),
+            )
+        } else {
+            (font, &sf)
+        };
+        if let Some((pu, p)) = prev {
+            if pu == u {
+                pen += sfont.kern(p, id);
+            }
+        }
+        let g = id.with_scale_and_position(sfont.scale(), point(pen, baseline));
+        pen += sfont.h_advance(id);
+        prev = Some((u, id));
+        let Some(o) = f.outline_glyph(g) else { continue };
         let b = o.px_bounds();
         o.draw(|gx, gy, cov| {
             let (px, py) = (b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32);

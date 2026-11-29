@@ -1012,9 +1012,9 @@ fn draw_device(
                     t.map_points(&mut pts);
                     let k = (t.sx * t.sx + t.ky * t.ky).sqrt();
                     let size = text_size * k;
-                    let ext = text_extent(font, title, size);
+                    let ext = text_extent(font, fonts.cjk(), title, size);
                     let origin = pos2(pts[0].x - ext.x / 2.0, pts[0].y - ext.y / 2.0);
-                    draw_text_px(pen.pm, font, title, size, origin, egui_color(text));
+                    draw_text_px(pen.pm, font, fonts.cjk(), title, size, origin, egui_color(text));
                 }
             } else {
                 // Thin separator between the title bar and the content.

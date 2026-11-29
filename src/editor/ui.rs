@@ -43,6 +43,31 @@ pub fn setup_style(ctx: &egui::Context, fonts: &Arc<Fonts>) {
             list.insert(0, "annot".into());
         }
     }
+    // Segoe UI has no Japanese glyphs: register the system CJK font (Yu Gothic /
+    // Meiryo / MS Gothic) at the end of every family, so glyphs the interface font
+    // lacks fall back to it and the Japanese interface does not render as boxes.
+    if let Some(cjk) = fonts.cjk_bytes {
+        defs.font_data.insert("cjk".into(), Arc::new(FontData::from_static(cjk)));
+        let cjk_bold = fonts.cjk_bold_bytes.unwrap_or(cjk);
+        defs.font_data.insert("cjk_bold".into(), Arc::new(FontData::from_static(cjk_bold)));
+        for (name, fb) in [
+            ("annot", "cjk"),
+            ("annot_italic", "cjk"),
+            ("annot_bold", "cjk_bold"),
+            ("annot_bold_italic", "cjk_bold"),
+            ("ui_semibold", "cjk_bold"),
+        ] {
+            if let Some(list) = defs.families.get_mut(&FontFamily::Name(name.into())) {
+                list.push(fb.into());
+            }
+        }
+        if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
+            list.push("cjk".into());
+        }
+        if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
+            list.push("cjk".into());
+        }
+    }
     ctx.set_fonts(defs);
 
     let p = pal();

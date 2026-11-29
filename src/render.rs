@@ -19,6 +19,11 @@ pub struct Fonts {
     pub bold_italic_bytes: &'static [u8],
     /// Semibold UI font (labels); same as bold when the system has none.
     pub semibold_bytes: &'static [u8],
+    /// CJK fallback (Yu Gothic / Meiryo / MS Gothic on Japanese Windows): Segoe UI has
+    /// no Japanese glyphs, so without this the Japanese interface renders as boxes.
+    pub cjk: Option<FontArc>,
+    pub cjk_bytes: Option<&'static [u8]>,
+    pub cjk_bold_bytes: Option<&'static [u8]>,
 }
 
 impl Fonts {
@@ -65,6 +70,9 @@ impl Fonts {
         let italic = from_disk(&["segoeuii.ttf"]).unwrap_or(regular);
         let bold_italic = from_disk(&["segoeuiz.ttf"]).unwrap_or(bold);
         let semibold = from_disk(&["seguisb.ttf"]).unwrap_or(bold);
+        let cjk_bytes = from_disk(&["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]);
+        let cjk_bold_bytes = from_disk(&["YuGothB.ttc", "meiryob.ttc", "msgothic.ttc"]);
+        let cjk = cjk_bytes.and_then(|b| ab_glyph::FontRef::try_from_slice(b).ok()).map(FontArc::from);
         let arc = |b: &'static [u8]| FontArc::from(ab_glyph::FontRef::try_from_slice(b).expect("valid font"));
         Arc::new(Self {
             regular: arc(regular),
@@ -76,6 +84,9 @@ impl Fonts {
             italic_bytes: italic,
             bold_italic_bytes: bold_italic,
             semibold_bytes: semibold,
+            cjk,
+            cjk_bytes,
+            cjk_bold_bytes,
         })
     }
 
@@ -92,6 +103,11 @@ impl Fonts {
             (false, true) => &self.italic,
             (true, true) => &self.bold_italic,
         }
+    }
+
+    /// The CJK fallback font, for glyphs the interface font does not have.
+    pub fn cjk(&self) -> Option<&FontArc> {
+        self.cjk.as_ref()
     }
 
     /// Ascent (px) and the height above the baseline of the middle of the digits, for an em size.
@@ -117,6 +133,8 @@ pub fn text_padding(size: f32) -> f32 {
 
 struct LaidGlyph {
     glyph: ab_glyph::Glyph,
+    /// Draw this glyph from the CJK fallback font instead of the main font.
+    cjk: bool,
 }
 
 /// One laid-out line: baseline y and horizontal extent.
@@ -154,20 +172,48 @@ fn break_lines(chars: &[char], adv: &[f32], max_w: Option<f32>) -> Vec<(usize, u
 }
 
 /// Lays out multi-line text with its top-left at `origin`, wrapping lines at `wrap` pixels
-/// when given. Returns glyphs, lines and the text size.
-fn layout(font: &FontArc, text: &str, size: f32, origin: Pos2, wrap: Option<f32>) -> (Vec<LaidGlyph>, Vec<Line>, Vec2) {
+/// when given. Returns glyphs, lines and the text size. Chars the main font lacks are
+/// taken from `cjk` (the CJK fallback) when it has them.
+fn layout(
+    font: &FontArc,
+    cjk: Option<&FontArc>,
+    text: &str,
+    size: f32,
+    origin: Pos2,
+    wrap: Option<f32>,
+) -> (Vec<LaidGlyph>, Vec<Line>, Vec2) {
     let scaled = font.as_scaled(px_scale(font, size));
+    let scaled_cjk = cjk.map(|f| f.as_scaled(px_scale(f, size)));
     let line_h = scaled.height() + scaled.line_gap();
     let mut out = Vec::new();
     let mut lines = Vec::new();
     let mut max_w: f32 = 0.0;
     for para in text.split('\n') {
         let chars: Vec<char> = para.chars().collect();
-        let ids: Vec<_> = chars.iter().map(|c| scaled.glyph_id(*c)).collect();
-        let adv: Vec<f32> = ids
+        // Per char: (taken from the CJK font, glyph id in that font).
+        let picks: Vec<(bool, ab_glyph::GlyphId)> = chars
+            .iter()
+            .map(|&c| {
+                let id = scaled.glyph_id(c);
+                if id == ab_glyph::GlyphId(0) {
+                    if let Some(sc) = &scaled_cjk {
+                        let cid = sc.glyph_id(c);
+                        if cid != ab_glyph::GlyphId(0) {
+                            return (true, cid);
+                        }
+                    }
+                }
+                (false, id)
+            })
+            .collect();
+        let font_of = |u: bool| if u { scaled_cjk.as_ref().expect("cjk pick without cjk font") } else { &scaled };
+        let hadv: Vec<f32> = picks.iter().map(|&(u, id)| font_of(u).h_advance(id)).collect();
+        let adv: Vec<f32> = picks
             .iter()
             .enumerate()
-            .map(|(i, id)| scaled.h_advance(*id) + if i > 0 { scaled.kern(ids[i - 1], *id) } else { 0.0 })
+            .map(|(i, &(u, id))| {
+                hadv[i] + if i > 0 && picks[i - 1].0 == u { font_of(u).kern(picks[i - 1].1, id) } else { 0.0 }
+            })
             .collect();
         let ranges = break_lines(&chars, &adv, wrap);
         let last = ranges.len() - 1;
@@ -175,19 +221,21 @@ fn layout(font: &FontArc, text: &str, size: f32, origin: Pos2, wrap: Option<f32>
             let baseline = origin.y + scaled.ascent() + lines.len() as f32 * line_h;
             let mut x = origin.x;
             for i in s..e {
-                if i > s {
-                    x += scaled.kern(ids[i - 1], ids[i]);
+                let (u, id) = picks[i];
+                if i > s && picks[i - 1].0 == u {
+                    x += font_of(u).kern(picks[i - 1].1, id);
                 }
                 out.push(LaidGlyph {
-                    glyph: ids[i].with_scale_and_position(scaled.scale(), ab_glyph::point(x, baseline)),
+                    glyph: id.with_scale_and_position(font_of(u).scale(), ab_glyph::point(x, baseline)),
+                    cjk: u,
                 });
-                x += scaled.h_advance(ids[i]);
+                x += hadv[i];
             }
             // A wrapped line does not count the spaces it ends with.
             let mut x1 = x;
             if ri < last {
                 for i in (s..e).rev().take_while(|i| chars[*i] == ' ') {
-                    x1 -= scaled.h_advance(ids[i]);
+                    x1 -= hadv[i];
                 }
             }
             max_w = max_w.max(x1 - origin.x);
@@ -228,7 +276,7 @@ pub fn text_box_size(fonts: &Fonts, ann: &Annotation, bound_w: f32) -> Vec2 {
         Kind::Text(t) => {
             let font = fonts.font(ann.style.bold, ann.style.italic);
             let wrap = Some(text_wrap_width(ann, bound_w));
-            let (_, _, sz) = layout(font, if t.is_empty() { " " } else { t }, ann.style.font_size, Pos2::ZERO, wrap);
+            let (_, _, sz) = layout(font, fonts.cjk(), if t.is_empty() { " " } else { t }, ann.style.font_size, Pos2::ZERO, wrap);
             let pad = text_padding(ann.style.font_size);
             let w = match text_fixed_width(ann) {
                 Some(w) => w,
@@ -240,7 +288,7 @@ pub fn text_box_size(fonts: &Fonts, ann: &Annotation, bound_w: f32) -> Vec2 {
             let font = fonts.font(ann.style.bold, ann.style.italic);
             let wrap = Some(text_wrap_width(ann, bound_w));
             let size = ann.style.font_size;
-            let (_, _, sz) = layout(font, if text.is_empty() { " " } else { text }, size, Pos2::ZERO, wrap);
+            let (_, _, sz) = layout(font, fonts.cjk(), if text.is_empty() { " " } else { text }, size, Pos2::ZERO, wrap);
             let r = ann.rect();
             Vec2::new(r.width(), r.height().max(sz.y + callout_padding(size) * 2.0))
         }
@@ -473,7 +521,7 @@ impl Renderer {
                 let text = n.to_string();
                 let size = step_text_size(r, *n);
                 let font = &self.fonts.bold;
-                let (glyphs, _, sz) = layout(font, &text, size, Pos2::ZERO, None);
+                let (glyphs, _, sz) = layout(font, None, &text, size, Pos2::ZERO, None);
                 // Center the digits' ink, not the line box (which includes room for descenders).
                 let mut ink = Rect::NOTHING;
                 for g in &glyphs {
@@ -521,7 +569,7 @@ impl Renderer {
                 let pad = callout_padding(size);
                 let font = self.fonts.font(st.bold, st.italic);
                 let wrap = Some(text_wrap_width(ann, self.base.width() as f32));
-                draw_text_wrapped(pm, font, text, size, r.min + Vec2::splat(pad), callout_text_color(st), wrap);
+                draw_text_wrapped(pm, font, self.fonts.cjk(), text, size, r.min + Vec2::splat(pad), callout_text_color(st), wrap);
             }
             Kind::Pointer(img) => draw_image(pm, img, ann.rect()),
             Kind::Emoji(id) => {
@@ -545,9 +593,9 @@ impl Renderer {
                 let font = self.fonts.font(st.bold, st.italic);
                 let origin = ann.a + Vec2::splat(pad);
                 let wrap = Some(text_wrap_width(ann, self.base.width() as f32));
-                draw_text_wrapped(pm, font, text, size, origin, st.stroke, wrap);
+                draw_text_wrapped(pm, font, self.fonts.cjk(), text, size, origin, st.stroke, wrap);
                 if st.underline || st.strike {
-                    let (_, lines, _) = layout(font, text, size, origin, wrap);
+                    let (_, lines, _) = layout(font, self.fonts.cjk(), text, size, origin, wrap);
                     let p = paint(st.stroke);
                     for l in lines.iter().filter(|l| l.x1 > l.x0) {
                         let mut deco = Vec::new();
@@ -570,36 +618,46 @@ impl Renderer {
     }
 
     fn draw_text(&self, pm: &mut Pixmap, font: &FontArc, text: &str, size: f32, origin: Pos2, color: Color32) {
-        draw_text_px(pm, font, text, size, origin, color);
+        draw_text_px(pm, font, None, text, size, origin, color);
     }
 }
 
 /// Size of laid-out text (no padding), in pixels.
-pub fn text_extent(font: &FontArc, text: &str, size: f32) -> Vec2 {
-    layout(font, text, size, Pos2::ZERO, None).2
+pub fn text_extent(font: &FontArc, cjk: Option<&FontArc>, text: &str, size: f32) -> Vec2 {
+    layout(font, cjk, text, size, Pos2::ZERO, None).2
 }
 
 /// Draws text with its top-left at `origin`, in pixmap pixels.
-pub fn draw_text_px(pm: &mut Pixmap, font: &FontArc, text: &str, size: f32, origin: Pos2, color: Color32) {
-    draw_text_wrapped(pm, font, text, size, origin, color, None);
+pub fn draw_text_px(
+    pm: &mut Pixmap,
+    font: &FontArc,
+    cjk: Option<&FontArc>,
+    text: &str,
+    size: f32,
+    origin: Pos2,
+    color: Color32,
+) {
+    draw_text_wrapped(pm, font, cjk, text, size, origin, color, None);
 }
 
 /// Like `draw_text_px`, wrapping lines at `wrap` pixels.
 fn draw_text_wrapped(
     pm: &mut Pixmap,
     font: &FontArc,
+    cjk: Option<&FontArc>,
     text: &str,
     size: f32,
     origin: Pos2,
     color: Color32,
     wrap: Option<f32>,
 ) {
-    let (glyphs, _, _) = layout(font, text, size, origin, wrap);
+    let (glyphs, _, _) = layout(font, cjk, text, size, origin, wrap);
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
     let [cr, cg, cb, ca] = color.to_srgba_unmultiplied();
     for g in glyphs {
-        let Some(outline) = font.outline_glyph(g.glyph) else { continue };
+        let f = if g.cjk { cjk.unwrap_or(font) } else { font };
+        let Some(outline) = f.outline_glyph(g.glyph) else { continue };
         let b = outline.px_bounds();
         outline.draw(|gx, gy, cov| {
             let x = b.min.x as i32 + gx as i32;
