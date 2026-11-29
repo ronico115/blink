@@ -1,0 +1,46 @@
+name: Build JA
+
+# Custom workflow for the Japanese build on this fork (the upstream build.yml
+# is not enabled on forks). Builds and tests Blink, then packages the NSIS
+# installer and the portable exe as artifacts.
+
+on:
+  push:
+    branches: ["ja-build"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Install NSIS
+        shell: pwsh
+        run: ./tools/install-nsis.ps1
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force dist | Out-Null
+          makensis /DVERSION=$version /DEXE=..\target\release\Blink.exe installer\blink.nsi
+          Copy-Item target\release\Blink.exe dist\Blink-portable.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Blink-windows-ja
+          path: dist/*.exe
