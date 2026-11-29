@@ -18,6 +18,7 @@ mod i18n;
 mod i18n_de;
 mod i18n_es;
 mod i18n_fr;
+mod i18n_ja;
 mod i18n_nl;
 mod i18n_pt;
 mod imageio;
